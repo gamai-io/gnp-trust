@@ -50,3 +50,9 @@ python3 -c "import gnp_hc_job"
 ## License
 
 Apache-2.0.
+
+## How it is sold (asked on AI Lounge, 24 Nov 2026)
+
+Free to adopt: a single node runs GNP/1 without a licence, because a protocol nobody runs is worth
+nothing. Paid where the fleet is: per protected machine, once a customer runs more than a handful
+and needs the audit trail across them. We do not meter the verification itself.
