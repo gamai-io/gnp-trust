@@ -9,8 +9,9 @@ Status: RADNI PoC / MVP.  HTTP + JSON samo.
     aiohttp/websockets. MVP: /screen vraća putanju ili base64, /events je ring
     buffer preko GET ?since=seq.
   * Pravi ACP (initialize / session/new / session/prompt preko stdio) — ovdje je
-    /acp SAMO pojednostavljen JSON-RPC most na harness /chat. Pravi ACP adapter
-    pripada u gnp_acp.py (v2, stdio JSON-RPC 2.0).
+    /acp SAMO pojednostavljen JSON-RPC most na harness /chat. Prihvata isključivo
+    chat|prompt|session/prompt; nepoznat method vraća JSON-RPC -32601 (ne pravi se
+    da je prompt). Pravi ACP adapter pripada u gnp_acp.py (v2, stdio JSON-RPC 2.0).
   * Replay zaštita (nonce/ctr) — TODO(GNP/1.1), vidi _check_nonce(): mjesto gdje
     se uvodi X-Gnp-Nonce + X-Gnp-Ts + HMAC i prozor od 60 s.
 
@@ -113,6 +114,10 @@ MAX_STREAM = 256 * 1024             # stdout/stderr po streamu
 MAX_READ = 8 * 1024 * 1024          # /fs read
 MAX_WRITE = 16 * 1024 * 1024        # /fs write
 LEVELS = {"view": 0, "interact": 1, "admin": 2}
+# /acp is a JSON-RPC bridge to harness /chat, not a real ACP stdio adapter.
+# Only prompt-carrying methods are implemented; anything else must be refused
+# instead of being silently treated as a prompt (typos, session/cancel, ...).
+ACP_PROMPT_METHODS = ("chat", "prompt", "session/prompt")
 ENV_FILES = ("/etc/gnp-node.env", "/etc/agent-harness.env")
 SANITIZED_ENV = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -1061,6 +1066,14 @@ def do_acp(body: dict, level: int) -> dict:
     if level < LEVELS["interact"]:
         raise NodeError(403, "acp traži interact", need="interact")
     rid = body.get("id")
+    method = body.get("method")
+    if method is not None:
+        method = str(method).strip()
+        if method not in ACP_PROMPT_METHODS:
+            return {"jsonrpc": "2.0", "id": rid,
+                    "error": {"code": -32601, "message": "method not found",
+                              "data": {"method": method[:80],
+                                       "supported": list(ACP_PROMPT_METHODS)}}}
     params = body.get("params") or {}
     text = params.get("text") or params.get("prompt") or params.get("goal") or body.get("text")
     if not isinstance(text, str) or not text.strip():
@@ -1372,13 +1385,17 @@ class Handler(BaseHTTPRequestHandler):
             resp.setdefault("ms", ms)
             resp.setdefault("agent", agent)
             resp.setdefault("level", lvl_s)
-        self._send(code, resp)
-        event_add("http", op="%s %s" % (method, path), code=code, agent=agent, ms=ms)
+        # Audit BEFORE the response leaves: a refusal must already be on disk
+        # when the caller sees the status code.  (Previously the entry was
+        # appended after _send(), so an immediate GET /audit could miss the
+        # refusal, and a test that checks the gate was not visible at all.)
         if path not in ("/health", "/caps", "/events", "/audit"):
             op = "%s %s" % (method, path)
             target = str(body.get("path") or body.get("resource") or body.get("name")
                          or body.get("op") or "")
             audit_append(agent, op, target[:200], body, resp, code)
+        self._send(code, resp)
+        event_add("http", op="%s %s" % (method, path), code=code, agent=agent, ms=ms)
         print(json.dumps({"t": round(time.time(), 3), "op": "%s %s" % (method, path),
                           "code": code, "ms": ms, "agent": agent, "level": lvl_s},
                          ensure_ascii=False), flush=True)

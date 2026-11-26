@@ -6,6 +6,7 @@ stanja (lease DB, audit, agents.json). Port je 0 -> OS dodijeli slobodan.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
@@ -24,6 +26,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_PY = ROOT / "gnp_node.py"
+# `python -m pytest` already puts the repo root on sys.path; direct `pytest`
+# does not. Keep `import gnp_node` working in both cases.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 TOKENS = {
     "legacy": "tok-legacy-0123456789",
@@ -180,3 +186,152 @@ def node(tmp_path):
 def allowed_dir(tmp_path_factory):
     """Direktorij pod /tmp koji NIJE GNP base (dozvoljen za /fs write)."""
     return tmp_path_factory.mktemp("gnp-allowed")
+
+
+# --------------------------------------------------------------------------
+# In-process node with stubbed upstreams.
+#
+# The subprocess fixture above proves the gate.  These fixtures run the same
+# Handler on an ephemeral port inside the test process so the six proxied
+# endpoints (/screen /input /ui /mcp /acp /job) can be exercised *past* the
+# gate: hc_call() and http_json() are replaced with fakes via monkeypatch, so
+# no HC / harness / jobs service is needed.  The HTTP surface (status codes,
+# audit, nonce, auth) is still the real one.
+# --------------------------------------------------------------------------
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"fake-png-payload"
+JPG_BYTES = b"\xff\xd8\xff\xe0" + b"fake-jpeg-payload"
+
+
+class HandlerStubs:
+    """Fake HC (screen/UI/input) and fake harness/jobs HTTP upstream."""
+
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.shot_path = tmp / "shot.png"
+        self.shot_path.write_bytes(PNG_BYTES)
+        self.shots_dir = tmp / "shots"
+        self.shots_dir.mkdir(mode=0o700)
+
+        self.hc_calls: list[str] = []
+        self.hc_fail: set[str] = set()
+        self.hc_handlers: dict = {}
+
+        self.http_calls: list[dict] = []
+        self.http_routes: dict = {}
+
+    # -- fake HC (raw JSON line over TCP in production, a function here)
+    def hc_call(self, cmd: str, timeout: float = 25.0) -> dict:
+        self.hc_calls.append(cmd)
+        name = str(cmd).split(" ", 1)[0]
+        if name in self.hc_fail:
+            return {"ok": False, "err": "fake hc failure"}
+        fn = self.hc_handlers.get(name)
+        if fn is not None:
+            return fn(cmd)
+        if name == "screenshot":
+            return {"ok": True, "file": str(self.shot_path), "size": len(PNG_BYTES)}
+        if name in ("shot_fast", "shot_region"):
+            return {"ok": True, "w": 4, "h": 3,
+                    "jpg_b64": base64.b64encode(JPG_BYTES).decode("ascii")}
+        if name == "uiatree":
+            return {"ok": True, "tree": [
+                {"ref": "e1", "name": "OK", "role": "button"},
+                {"ref": "e2", "name": "Cancel", "role": "button"},
+            ]}
+        if name == "windows":
+            return {"ok": True, "windows": [{"id": 1, "title": "fake-window"}]}
+        return {"ok": True, "out": "fake:" + str(cmd)}
+
+    # -- fake harness (/mcp/tools, /mcp/call, /chat) and jobs (/jobs)
+    def http_json(self, method: str, url: str, body=None, token: str = "",
+                  timeout: float = 60.0):
+        self.http_calls.append({"method": method, "url": url, "body": body,
+                                "token": token, "timeout": timeout})
+        path = urllib.parse.urlsplit(url).path
+        override = self.http_routes.get((method, path))
+        if override is not None:
+            return override
+        if (method, path) == ("GET", "/mcp/tools"):
+            return 200, {"ok": True, "count": 1,
+                         "tools": [{"name": "echo", "desc": "fake"}]}
+        if (method, path) == ("POST", "/mcp/call"):
+            name = (body or {}).get("name")
+            return 200, {"ok": True, "name": name,
+                         "result": {"echo": (body or {}).get("args")}}
+        if (method, path) == ("POST", "/chat"):
+            return 200, {"ok": True, "text": "acp-ok",
+                         "sid": (body or {}).get("sid") or "sid-1"}
+        if (method, path) == ("POST", "/jobs"):
+            return 202, {"ok": True, "job_id": "job-1", "state": "queued"}
+        return 404, {"ok": False, "err": "fake upstream: no route"}
+
+
+def prepare_handler_node(monkeypatch, base: Path, tmp: Path):
+    """Import gnp_node and point it at *base*, with stubbed upstreams.
+
+    Returns (module, stubs).  The caller owns the server lifetime.
+    """
+    import gnp_node as gnp
+
+    base.mkdir(parents=True, exist_ok=True)
+    write_policy(base)
+    stubs = HandlerStubs(tmp)
+
+    monkeypatch.setattr(gnp, "BASE", str(base))
+    monkeypatch.setattr(gnp, "DB_PATH", str(base / "node_leases.db"))
+    monkeypatch.setattr(gnp, "AUDIT_PATH", str(base / "node_audit.jsonl"))
+    monkeypatch.setattr(gnp, "AGENTS_PATH", str(base / "node_agents.json"))
+    monkeypatch.setattr(gnp, "NODE", "test-node")
+    monkeypatch.setattr(gnp, "TOKEN", TOKENS["legacy"])
+    monkeypatch.setattr(gnp, "HARNESS_TOKEN", "tok-harness-outbound")
+    monkeypatch.setattr(gnp, "TRUST_LOOPBACK", False)
+    # Fresh per-test state (the module is imported once per pytest process).
+    monkeypatch.setattr(gnp, "_db_ready", False)
+    monkeypatch.setattr(gnp, "_agents_cache", {"mtime": 0.0, "data": None})
+    monkeypatch.setattr(gnp, "_audit_state",
+                        {"seq": 0, "last": "genesis", "loaded": False})
+    monkeypatch.setattr(gnp, "_nonce_seen", {})
+    # No probing of real local ports during /caps or node_name lookups.
+    monkeypatch.setattr(gnp, "_port_open", lambda *a, **k: False)
+    # Keep screenshot files inside tmp instead of the shared /tmp dir.
+    monkeypatch.setattr(gnp, "_ensure_private_dir",
+                        lambda _d: str(stubs.shots_dir))
+    monkeypatch.setattr(gnp, "hc_call", stubs.hc_call)
+    monkeypatch.setattr(gnp, "http_json", stubs.http_json)
+    monkeypatch.setattr(gnp.Handler, "log_message", lambda *a, **k: None)
+    # The per-request stdout mirror is written from a server thread and can
+    # land after pytest's capture ends; the file audit is what the tests read.
+    monkeypatch.setattr(gnp, "print", lambda *a, **k: None, raising=False)
+    return gnp, stubs
+
+
+def serve_in_process(gnp, ssl_context=None):
+    """Start gnp.Handler on an ephemeral port in a daemon thread."""
+    srv = gnp.Srv(("127.0.0.1", 0), gnp.Handler)
+    if ssl_context is not None:
+        srv.socket = ssl_context.wrap_socket(srv.socket, server_side=True)
+    thread = threading.Thread(target=lambda: srv.serve_forever(poll_interval=0.05),
+                              daemon=True)
+    thread.start()
+    return srv, thread, srv.server_address[1]
+
+
+def stop_in_process(srv, thread) -> None:
+    srv.shutdown()
+    srv.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.fixture()
+def handler_node(tmp_path, monkeypatch):
+    """Real HTTP node, stubbed HC/harness/jobs, fresh lease DB and audit."""
+    base = tmp_path / "base"
+    gnp, stubs = prepare_handler_node(monkeypatch, base, tmp_path)
+    srv, thread, port = serve_in_process(gnp)
+    node = Node(port, base)
+    node.stubs = stubs
+    node.gnp = gnp
+    try:
+        yield node
+    finally:
+        stop_in_process(srv, thread)

@@ -78,8 +78,11 @@ Every row needs a **verified token**; there is no anonymous route (not even
   directory, the audit/lease/policy files, `.ssh` or shell rc files.
 - **Secrets** (`.env`, `.ssh`, keys, `api_keys.env`, `node_agents.json`, …) are denied
   for read/write/exec, including as `/exec` arguments after realpath resolution.
-- **mTLS** (`--tls`): the server requires a client certificate signed by the CA
-  (`tests/` verifies that a handshake without one fails).
+- **mTLS** (`--tls`): the server requires a client certificate signed by the CA.
+  The certificate proves the **connection, not the agent**: one certificate used with
+  two different tokens is two different agents, the certificate alone is `401`, and a
+  forged `X-Gnp-Agent` is still refused after a successful handshake (pinned by
+  `test_mtls_certificate_proves_the_connection_not_the_agent`).
 - Children run with a sanitized environment and a hard timeout. Audit is append-only
   JSONL with a verifiable hash chain.
 
@@ -104,14 +107,16 @@ Per-agent policy lives in `$GNP_NODE_BASE/node_agents.json` (mode 0600):
 
 ```bash
 python -m pip install pytest cryptography
-python -m pytest -q          # ~6 s, starts real daemons on ephemeral ports
+python -m pytest -q          # ~12 s, real daemon + in-process stubs, ephemeral ports
 ```
 
 Covers: anonymous/wrong/expired token ⇒ 401; identity spoof via header/body;
 tier escalation; `env`/`git`/`sh` RCE attempts from `interact`; stale fencing token;
 foreign lease owner; path traversal + symlink escape; `/fs` write to policy/audit/lease
-files; fail-closed startup; mTLS without a client cert. CI runs the same suite
-(`.github/workflows/ci.yml`).
+files; fail-closed startup; mTLS without a client cert. `tests/test_gnp_endpoints.py`
+additionally drives `/screen`, `/input`, `/ui`, `/mcp`, `/acp` and `/job` **past** the
+gate with stubbed HC/harness/jobs (see Limitations for exactly what that does and does
+not prove). CI runs the same suite (`.github/workflows/ci.yml`).
 
 ## What changed in this hardening pass
 
@@ -145,7 +150,11 @@ files; fail-closed startup; mTLS without a client cert. CI runs the same suite
   local root/OS compromise still reads it.
 - mTLS authenticates the **connection**, not the agent: a client certificate is not
   mapped to a policy entry, so the bearer token still decides identity. Per-agent
-  certificates are not issued automatically.
+  certificates are not issued automatically. This limitation is now pinned by a test
+  rather than implied: `test_mtls_certificate_proves_the_connection_not_the_agent`
+  uses one valid certificate with two different tokens (⇒ two agents), shows that the
+  certificate alone is `401`, and that a forged `X-Gnp-Agent` is refused after the
+  handshake.
 - `interact` is **not** a sandbox. It can read any non-secret file under `/root`,
   `/tmp`, `/opt`, `/home` (the secret filter is name-based), drive HC input through
   `/input` and `/ui act` (behind a lease), and enqueue jobs — that is the tier's job.
@@ -159,9 +168,21 @@ files; fail-closed startup; mTLS without a client cert. CI runs the same suite
   if the disk fills later the entry is dropped and only logged to stdout.
 - Per-command Ed25519 signatures (`require_sig` in the policy) are optional and off by
   default.
-- **Not verified here:** screenshots, `/input`, `/ui`, `/mcp`, `/acp` and `/job` against
-  a live HC/harness — there is no HC or harness in CI, so tests cover them only up to
-  the auth and lease gate. Windows behaviour of the daemon is untested.
+- **Tested with stubbed upstreams (not live):** `/screen`, `/input`, `/ui`, `/mcp`,
+  `/acp` and `/job` are driven past the auth gate with a fake HC capture / UI tree /
+  input sink, a fake MCP server, a fake ACP peer and a fake job runner. That pins the
+  endpoint contract: documented status codes and required fields; `view` cannot call
+  `mcp call`, `ui act`, `/acp` or `/job`; lease-bound actions refuse a missing
+  `holder`+`token`; unknown `op`/JSON-RPC method is refused (`400` / `-32601`) instead
+  of defaulted; upstream 5xx maps to `502` / `-32000`; and responses do not echo the
+  agent token, the lease fencing token, the outbound harness token or the agent policy.
+  Refusals (401/403/409) are audited with the verified identity (`anonymous`, `viewer`,
+  …) and the entry is written *before* the response leaves.
+- **Not verified here:** the six endpoints against a **live** HC/desktop, harness and
+  jobs worker. Real X11/Windows screen capture and input injection, real MCP tool
+  execution, real harness `/chat` answers and real job execution remain untested, as
+  does Firecracker/microVM or other OS-level isolation for `interact`, multi-node
+  SQLite lease contention, network partitions, and Windows daemon behaviour.
 
 ## License
 
