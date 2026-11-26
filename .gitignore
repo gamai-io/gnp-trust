@@ -1,6 +1,7 @@
 *.db
 *.jsonl
 __pycache__/
+.pytest_cache/
 .pki/
 
 # gama-secrets-guard

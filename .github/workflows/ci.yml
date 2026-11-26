@@ -9,3 +9,15 @@ jobs:
         with: { python-version: '3.12' }
       - run: pip install cryptography
       - run: bash tests/smoke.sh
+
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Install test deps
+        run: python -m pip install -q pytest cryptography
+      - name: pytest (auth / tiers / leases / path safety)
+        run: python -m pytest -q --durations=5

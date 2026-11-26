@@ -14,16 +14,25 @@ Status: RADNI PoC / MVP.  HTTP + JSON samo.
   * Replay zaštita (nonce/ctr) — TODO(GNP/1.1), vidi _check_nonce(): mjesto gdje
     se uvodi X-Gnp-Nonce + X-Gnp-Ts + HMAC i prozor od 60 s.
 
-Sigurnost MVP:
-  * X-Token (HC token) obavezan na SVAKI zahtjev. Loopback bez headera se
-    prihvata SAMO ako je GNP_NODE_TRUST_LOOPBACK=1.
-  * Nivoi: X-Gnp-Level: view|interact|admin (default view).
-      view      : /health /caps /screen /fs(read|list|stat) /mcp(op=list) /audit /events /lease(read? ne)
-      interact  : + /exec(bez shell) /fs(write|move) /input /lease /mcp(call) /acp /job
-      admin     : + /exec shell=true + docker
-  * /input traži lease "input:<node>" (holder + fencing token) PRIJE HC akcije.
-  * /fs: realpath + allowlist korijena (/root,/tmp,/opt,/home), If-Match sha256.
-  * /exec: bez shell=True (osim admin), timeout, max 256 KB izlaza po streamu.
+Sigurnost MVP (vidi i README "Guarantees"):
+  * X-Token je obavezan na SVAKI zahtjev (uključujući /health). Identitet se
+    izvodi ISKLJUČIVO iz verifikovanog tokena (SHA-256 match u agents.json);
+    X-Gnp-Agent samo potvrđuje identitet i 401 ako se ne slaže. Loopback bez
+    tokena se prihvata SAMO ako je GNP_NODE_TRUST_LOOPBACK=1, i tada je
+    identitet "loopback" (interact), nikad admin.
+  * Fail closed: bez ijednog kredencijala daemon ne starta; nečitljiv policy
+    fajl = 503; neupisiv audit/lease store = daemon ne starta.
+  * Nivoi: X-Gnp-Level: view|interact|admin (default view; može samo sniziti).
+      view      : /auth /health /caps /screen /fs(read|list|stat) /mcp(op=list) /audit /events
+      interact  : + /exec(bez shell) /fs(write|move) /input /lease /mcp(call) /acp /job /ui(act)
+      admin     : + /exec shell=true + docker + rukovanje tuđim lease-om
+  * /input traži lease "input:<node>" (holder + fencing token) PRIJE HC akcije;
+    lease je vezan za vlasnika (identitet iz tokena), stale token se odbija.
+  * /fs: realpath + allowlist korijena (/root,/tmp,/opt,/home), If-Match sha256;
+    write ne smije u GNP base/audit/lease/policy ni kroz symlink.
+  * /exec: bez shell=True (osim admin), timeout, max 256 KB izlaza po streamu;
+    interact allowlist NE sadrži programe koji spawn-uju druge (sh, env, git...),
+    a argumenti-putanje moraju ostati u FS korijenima.
   * Yama: dijete dobija SANITIZOVAN env (bez tajni iz env-a).
 
 Pokretanje:
@@ -33,6 +42,7 @@ Pokretanje:
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import hmac
@@ -73,19 +83,28 @@ SECRET_DENY = (
     "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".pem", ".key", ".p12", ".pfx",
     ".git-credentials", ".netrc", "kubeconfig", "auth.json", "_sessions.json",
     ".thunder", "cli_config.json", "node-daemon.env", "agent-harness.env",
-    "node_audit", "node_leases", "/vault", "secret",
+    "node_audit", "node_leases", "node_agents", "/vault", "secret",
 )
 # Interact smije samo ove programe; sve ostalo (bash/python/sudo/docker/find/xargs)
 # traži admin — inače je "interact" = root.
 INTERACT_EXEC_ALLOW = {
     "echo", "printf", "ls", "cat", "head", "tail", "wc", "grep", "date", "hostname",
     "whoami", "id", "uname", "pwd", "stat", "file", "du", "df", "free", "ps", "ss",
-    "uptime", "sleep", "true", "false", "env", "printenv", "which", "basename",
+    "uptime", "sleep", "true", "false", "printenv", "which", "basename",
     "dirname", "realpath", "cut", "sort", "uniq", "tr", "nl", "od", "md5sum",
-    "sha256sum", "git",
+    "sha256sum",
 }
-# Audit/lease fajlovi se ne smiju mijenjati kroz /fs write.
-FS_WRITE_DENY = ("node_audit", "node_leases", "/etc/", "/proc/", "/sys/")
+# NAMJERNO NEMA: env (env sh -c ...), git (git -c alias.x=!cmd x), find/xargs,
+# awk/sed/perl/python/sh/bash — svi spawn-uju proizvoljan program, pa bi
+# "interact" bio root bez admin nivoa.
+# Audit/lease/policy fajlovi + perzistentni root kod se ne smiju mijenjati
+# kroz /fs write. Provjerava se na realpath-u; BASE se dodaje u safe_path().
+FS_WRITE_DENY = (
+    "node_audit", "node_leases", "node_agents",
+    "/etc/", "/proc/", "/sys/", "/boot/", "/dev/",
+    "/.bashrc", "/.bash_profile", "/.profile", "/.zshrc", "/.zprofile",
+    "/.ssh/", "authorized_keys", "/.gnp/",
+)
 HC_ADDR = (os.environ.get("GNP_HC_HOST","127.0.0.1"), int(os.environ.get("GNP_HC_PORT","7100")))
 HARNESS = os.environ.get("GNP_HARNESS_URL","http://127.0.0.1:7125")
 JOBS = os.environ.get("GNP_JOBS_URL","http://127.0.0.1:7135")
@@ -317,15 +336,42 @@ def _db() -> sqlite3.Connection:
             ttl REAL NOT NULL,
             expires_at REAL NOT NULL,
             acquired_at REAL NOT NULL,
-            renewed_at REAL NOT NULL)""")
+            renewed_at REAL NOT NULL,
+            owner TEXT NOT NULL DEFAULT '')""")
+        # Migracija starih baza: owner = autentifikovani agent koji drži lease.
+        cols = {r[1] for r in cn.execute("PRAGMA table_info(leases)")}
+        if "owner" not in cols:
+            cn.execute("ALTER TABLE leases ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
         cn.commit()
         _db_ready = True
     return cn
 
 
-def lease_acquire(resource: str, holder: str, ttl: float) -> dict:
+@contextlib.contextmanager
+def _db_conn():
+    """Konekcija pod lock-om koja se UVIJEK zatvara (ranije je curila po pozivu)."""
+    with _db_lock:
+        cn = _db()
+        try:
+            yield cn
+        finally:
+            cn.close()
+
+
+def _lease_owner_ok(row_owner, owner) -> bool:
+    """Lease pripada agentu koji ga je uzeo (owner iz verifikovanog tokena).
+
+    Prazan owner = legacy red (prije migracije) -> dozvoljen, dokumentovano.
+    owner=None znači admin poziv (admin smije rukovati tuđim lease-om).
+    """
+    if not row_owner or owner is None:
+        return True
+    return hmac.compare_digest(str(row_owner), str(owner))
+
+
+def lease_acquire(resource: str, holder: str, ttl: float, owner: str = "") -> dict:
     now = time.time()
-    with _db_lock, _db() as cn:
+    with _db_conn() as cn:
         cn.execute("BEGIN IMMEDIATE")
         row = cn.execute("SELECT holder,token,ttl,expires_at FROM leases WHERE resource=?",
                          (resource,)).fetchone()
@@ -338,29 +384,32 @@ def lease_acquire(resource: str, holder: str, ttl: float) -> dict:
                             ttl_remaining=round(row[3] - now, 1), hint="koristi lease.renew")
         tok = hashlib.sha256(os.urandom(24)).hexdigest()[:16]
         exp = now + ttl
-        cn.execute("""INSERT INTO leases(resource,holder,token,ttl,expires_at,acquired_at,renewed_at)
-                      VALUES(?,?,?,?,?,?,?)
+        cn.execute("""INSERT INTO leases(resource,holder,token,ttl,expires_at,acquired_at,renewed_at,owner)
+                      VALUES(?,?,?,?,?,?,?,?)
                       ON CONFLICT(resource) DO UPDATE SET
                         holder=excluded.holder, token=excluded.token, ttl=excluded.ttl,
                         expires_at=excluded.expires_at, acquired_at=excluded.acquired_at,
-                        renewed_at=excluded.renewed_at""",
-                   (resource, holder, tok, ttl, exp, now, now))
+                        renewed_at=excluded.renewed_at, owner=excluded.owner""",
+                   (resource, holder, tok, ttl, exp, now, now, owner))
         cn.commit()
         return {"ok": True, "resource": resource, "holder": holder,
                 "fencing_token": tok, "renewed": False,
                 "expires_at": round(exp, 3), "ttl": ttl}
 
 
-def lease_renew(resource: str, holder: str, token: str, ttl: float) -> dict:
+def lease_renew(resource: str, holder: str, token: str, ttl: float, owner: str = "") -> dict:
     now = time.time()
-    with _db_lock, _db() as cn:
+    with _db_conn() as cn:
         cn.execute("BEGIN IMMEDIATE")
-        row = cn.execute("SELECT holder,token,expires_at FROM leases WHERE resource=?",
+        row = cn.execute("SELECT holder,token,expires_at,owner FROM leases WHERE resource=?",
                          (resource,)).fetchone()
         if not row:
             raise NodeError(404, "lease ne postoji", resource=resource)
         if row[0] != holder or not hmac.compare_digest(str(row[1]), str(token)):
             raise NodeError(409, "lease token/holder ne odgovara", resource=resource, holder=row[0])
+        if not _lease_owner_ok(row[3], owner):
+            raise NodeError(409, "lease pripada drugom agentu", resource=resource,
+                            holder=row[0])
         if row[2] <= now:
             raise NodeError(409, "lease istekao", resource=resource, holder=row[0])
         exp = now + ttl
@@ -371,30 +420,35 @@ def lease_renew(resource: str, holder: str, token: str, ttl: float) -> dict:
                 "expires_at": round(exp, 3), "ttl": ttl}
 
 
-def lease_release(resource: str, holder: str, token: str) -> dict:
-    with _db_lock, _db() as cn:
+def lease_release(resource: str, holder: str, token: str, owner: str = "") -> dict:
+    with _db_conn() as cn:
         cn.execute("BEGIN IMMEDIATE")
-        row = cn.execute("SELECT holder,token FROM leases WHERE resource=?",
+        row = cn.execute("SELECT holder,token,owner FROM leases WHERE resource=?",
                          (resource,)).fetchone()
         if not row:
             cn.commit()
             return {"ok": True, "resource": resource, "released": False, "note": "nije postojao"}
         if row[0] != holder or not hmac.compare_digest(str(row[1]), str(token)):
             raise NodeError(409, "lease token/holder ne odgovara", resource=resource, holder=row[0])
+        if not _lease_owner_ok(row[2], owner):
+            raise NodeError(409, "lease pripada drugom agentu", resource=resource,
+                            holder=row[0])
         cn.execute("DELETE FROM leases WHERE resource=?", (resource,))
         cn.commit()
         return {"ok": True, "resource": resource, "released": True}
 
 
-def lease_check(resource: str, holder: str, token: str) -> dict:
+def lease_check(resource: str, holder: str, token: str, owner: str = "") -> dict:
     now = time.time()
-    with _db_lock, _db() as cn:
-        row = cn.execute("SELECT holder,token,expires_at FROM leases WHERE resource=?",
+    with _db_conn() as cn:
+        row = cn.execute("SELECT holder,token,expires_at,owner FROM leases WHERE resource=?",
                          (resource,)).fetchone()
     if not row:
         raise NodeError(409, "nema lease za %s" % resource, resource=resource, need="lease")
     if row[0] != holder or not hmac.compare_digest(str(row[1]), str(token)):
         raise NodeError(409, "lease token/holder ne odgovara", resource=resource, holder=row[0])
+    if not _lease_owner_ok(row[3], owner):
+        raise NodeError(409, "lease pripada drugom agentu", resource=resource, holder=row[0])
     if row[2] <= now:
         raise NodeError(409, "lease istekao", resource=resource, holder=row[0])
     return {"holder": row[0], "expires_at": round(row[2], 3)}
@@ -402,7 +456,7 @@ def lease_check(resource: str, holder: str, token: str) -> dict:
 
 def lease_count() -> int:
     try:
-        with _db_lock, _db() as cn:
+        with _db_conn() as cn:
             return int(cn.execute("SELECT COUNT(*) FROM leases WHERE expires_at>?",
                                   (time.time(),)).fetchone()[0])
     except Exception:
@@ -415,15 +469,24 @@ _agents_cache = {"mtime": 0.0, "data": None}
 
 
 def agents_init() -> None:
-    """Kreiraj agents.json (600) ako ne postoji: legacy=interact, admin ako je env."""
+    """Kreiraj agents.json (0600) ako ne postoji: legacy=interact, admin ako je env.
+
+    Prazan token NIKAD ne ulazi u policy — sha256("") bi bio "važeći" hash za
+    prazan X-Token i to je klasičan fail-open na praznoj konfiguraciji.
+    """
     if os.path.exists(AGENTS_PATH):
         return
-    d = {"agents": {"legacy": {"token_sha256": _sha(TOKEN.encode("utf-8")), "level": "interact",
-                               "allow": ["*"]}}}
-    adm = os.environ.get("GNP_NODE_ADMIN_TOKEN") or ""
+    agents = {}
+    if TOKEN:
+        agents["legacy"] = {"token_sha256": _sha(TOKEN.encode("utf-8")),
+                            "level": "interact", "allow": ["*"]}
+    adm = (os.environ.get("GNP_NODE_ADMIN_TOKEN") or "").strip()
     if adm:
-        d["agents"]["admin"] = {"token_sha256": _sha(adm.encode("utf-8")), "level": "admin",
-                                "allow": ["*"]}
+        agents["admin"] = {"token_sha256": _sha(adm.encode("utf-8")),
+                           "level": "admin", "allow": ["*"]}
+    if not agents:
+        return  # bez ijednog kredencijala ne pravimo policy fajl
+    d = {"agents": agents}
     try:
         with open(AGENTS_PATH, "w", encoding="utf-8") as fh:
             json.dump(d, fh, indent=2)
@@ -432,20 +495,43 @@ def agents_init() -> None:
         pass
 
 
-def agents_get(aid: str):
+def agents_load():
+    """Vrati (agents_dict, ok).
+
+    ok=False znači da policy fajl postoji ali je nečitljiv/nevalidan — pozivalac
+    MORA odbiti zahtjev (fail closed), ne pasti na neki drugi "default".
+    Fajl koji ne postoji je ok=True sa praznim dict-om (bootstrap jedan-token).
+    """
     try:
         st = os.stat(AGENTS_PATH)
+    except FileNotFoundError:
+        return {}, True
     except OSError:
-        return None
+        return {}, False
     with _agents_lock:
         if _agents_cache["data"] is None or st.st_mtime != _agents_cache["mtime"]:
             try:
                 with open(AGENTS_PATH, encoding="utf-8") as fh:
-                    _agents_cache["data"] = json.load(fh)
+                    data = json.load(fh)
             except Exception:
-                return None
+                return {}, False
+            if not isinstance(data, dict):
+                return {}, False
+            _agents_cache["data"] = data
             _agents_cache["mtime"] = st.st_mtime
-        return (_agents_cache["data"].get("agents") or {}).get(aid)
+        data = _agents_cache["data"]
+    agents = data.get("agents") or {}
+    if not isinstance(agents, dict):
+        return {}, False
+    return agents, True
+
+
+def agents_get(aid: str):
+    agents, ok = agents_load()
+    if not ok:
+        return None
+    pol = agents.get(aid)
+    return pol if isinstance(pol, dict) else None
 
 
 # ---------------------------------------------------------------- path safety
@@ -454,16 +540,33 @@ def _is_secret(rp: str) -> bool:
     return any(d in low for d in SECRET_DENY)
 
 
-def safe_path(p: str) -> str:
+def _inside_roots(rp: str) -> bool:
+    return any(rp == root or rp.startswith(root + os.sep) for root in FS_ROOTS)
+
+
+def safe_path(p: str, write: bool = False) -> str:
+    """Realpath + allowlist korijena + deny tajni (+ deny write za audit/lease/policy).
+
+    realpath() razrješava ".." i symlink-ove PRIJE provjere, tako da
+    "/tmp/../etc/x" i "/tmp/link -> /etc/x" padaju na allowlisti.
+    """
     if not isinstance(p, str) or not p.strip():
         raise NodeError(400, "path obavezan")
+    if "\x00" in p:
+        raise NodeError(400, "path sadrži NUL")
     rp = os.path.realpath(p)
     if _is_secret(rp):
         raise NodeError(403, "pristup tajni blokiran", path=rp)
-    for root in FS_ROOTS:
-        if rp == root or rp.startswith(root + os.sep):
-            return rp
-    raise NodeError(403, "path van allowlist (%s)" % ",".join(FS_ROOTS), path=p)
+    if not _inside_roots(rp):
+        raise NodeError(403, "path van allowlist (%s)" % ",".join(FS_ROOTS), path=p)
+    if write:
+        low = rp.lower().replace("\\", "/")
+        base = os.path.realpath(BASE).rstrip(os.sep)
+        if base and (rp == base or rp.startswith(base + os.sep)):
+            raise NodeError(403, "pisanje u GNP base je blokirano", path=rp)
+        if any(d in low for d in FS_WRITE_DENY):
+            raise NodeError(403, "pisanje u zaštićeni fajl je blokirano", path=rp)
+    return rp
 
 
 # ---------------------------------------------------------------- hc proxy
@@ -594,20 +697,33 @@ def do_exec(body: dict, level: int) -> dict:
     else:
         args = list(argv) if argv is not None else parts
 
-    if level < LEVELS["admin"]:
-        if base not in INTERACT_EXEC_ALLOW:
-            raise NodeError(403, "interact: program nije u allowlisti", program=base,
-                            need="admin")
-        for a in args[1:]:
-            if isinstance(a, str) and a.startswith("/"):
-                rp = os.path.realpath(a)
-                if _is_secret(rp):
-                    raise NodeError(403, "argument pokazuje na tajnu", path=a)
-
     cwd = body.get("cwd") or BASE
     cwd = safe_path(cwd)
     if not os.path.isdir(cwd):
         raise NodeError(400, "cwd nije direktorij", cwd=cwd)
+
+    if level < LEVELS["admin"]:
+        if base not in INTERACT_EXEC_ALLOW:
+            raise NodeError(403, "interact: program nije u allowlisti", program=base,
+                            need="admin")
+        # Svaki argument (osim programa) razrješavamo kao putanju relativno na
+        # cwd, pa provjeravamo realpath. Ranije se gledao SAMO a.startswith("/"),
+        # pa su "cat ../../etc/x" i symlink "x -> /root/.ssh/id_rsa" prolazili.
+        # cwd je već unutar FS_ROOTS, pa obične riječi/opcije ("-n", "foo")
+        # razrješe unutar korijena i prolaze; samo stvarni izlasci padaju.
+        for a in args[1:]:
+            if not isinstance(a, str) or not a:
+                continue
+            cand = a if os.path.isabs(a) else os.path.join(cwd, a)
+            try:
+                rp = os.path.realpath(cand)
+            except (OSError, ValueError):
+                raise NodeError(403, "nevalidan argument putanje", path=a)
+            if _is_secret(a) or _is_secret(rp):
+                raise NodeError(403, "argument pokazuje na tajnu", path=a)
+            if not _inside_roots(rp):
+                raise NodeError(403, "argument van allowlist (%s)" %
+                                ",".join(FS_ROOTS), path=a)
     try:
         timeout = float(body.get("timeout", 30))
     except Exception:
@@ -665,7 +781,7 @@ def do_fs(body: dict, level: int) -> dict:
         items.sort(key=lambda x: (x["type"] != "dir", x["name"]))
         return {"ok": True, "op": "list", "path": p, "count": len(items), "entries": items}
 
-    p = safe_path(body.get("path"))
+    p = safe_path(body.get("path"), write=(op == "write"))
     if op == "read":
         if not os.path.isfile(p):
             raise NodeError(404, "fajl ne postoji", path=p)
@@ -705,12 +821,20 @@ def do_fs(body: dict, level: int) -> dict:
             cur = _sha(open(p, "rb").read())
             if not hmac.compare_digest(str(if_match), cur):
                 raise NodeError(409, "if_match mismatch", path=p, current_sha256=cur)
+        if os.path.isdir(p):
+            raise NodeError(400, "path je direktorij", path=p)
         d = os.path.dirname(p)
         if not os.path.isdir(d):
             raise NodeError(400, "roditeljski direktorij ne postoji", dir=d)
-        tmp = os.path.join(d, ".gnp_tmp_%d_%s" % (os.getpid(), os.path.basename(p)))
+        if os.path.realpath(d) != d or not _inside_roots(d):
+            raise NodeError(403, "roditeljski direktorij van allowlist", dir=d)
+        tmp = os.path.join(d, ".gnp_tmp_%d_%s_%s" % (
+            os.getpid(), os.urandom(4).hex(), os.path.basename(p)))
         try:
-            with open(tmp, "wb") as fh:
+            # O_EXCL|O_NOFOLLOW: ne pišemo kroz symlink i ne otimamo tuđi tmp.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -738,7 +862,7 @@ def do_fs(body: dict, level: int) -> dict:
         dst = body.get("dst") or body.get("dest") or body.get("to")
         if not isinstance(dst, str) or not dst.strip():
             raise NodeError(400, "dst obavezan")
-        src, dp = safe_path(body.get("path")), safe_path(dst)
+        src, dp = safe_path(body.get("path")), safe_path(dst, write=True)
         if not os.path.exists(src):
             raise NodeError(404, "izvor ne postoji", path=src)
         if os.path.isdir(dp):
@@ -747,6 +871,25 @@ def do_fs(body: dict, level: int) -> dict:
         return {"ok": True, "op": "move", "src": src, "dst": dp}
 
     raise NodeError(400, "nepoznat op (list|read|write|stat|move)")
+
+
+def _ensure_private_dir(d: str) -> str:
+    """Fiksni direktorij za screenshot-ove: bez symlink-a, prava 0700.
+
+    Bez ovoga lokalni korisnik može prekreirati /tmp/gnp_node_shots kao symlink
+    i usmjeriti pisanje van /tmp.
+    """
+    d = os.path.abspath(d)
+    if os.path.islink(d):
+        raise NodeError(500, "shot dir je symlink (odbijeno)", path=d)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    if not os.path.isdir(d):
+        raise NodeError(500, "shot dir nije direktorij", path=d)
+    return d
 
 
 def _img_b64(r: dict) -> str:
@@ -777,8 +920,7 @@ def do_screen(body: dict) -> dict:
             return {"ok": False, "op": "shot_fast", "hc": r}
         import base64
         raw = base64.b64decode(_img_b64(r))
-        d = "/tmp/gnp_node_shots"
-        os.makedirs(d, exist_ok=True)
+        d = _ensure_private_dir("/tmp/gnp_node_shots")
         path = os.path.join(d, "shot_fast_%d.jpg" % int(time.time() * 1000))
         with open(path, "wb") as fh:
             fh.write(raw)
@@ -797,8 +939,7 @@ def do_screen(body: dict) -> dict:
             return {"ok": False, "op": "region", "hc": r}
         import base64
         raw = base64.b64decode(_img_b64(r))
-        d = "/tmp/gnp_node_shots"
-        os.makedirs(d, exist_ok=True)
+        d = _ensure_private_dir("/tmp/gnp_node_shots")
         path = os.path.join(d, "region_%d.jpg" % int(time.time() * 1000))
         with open(path, "wb") as fh:
             fh.write(raw)
@@ -807,7 +948,7 @@ def do_screen(body: dict) -> dict:
     raise NodeError(400, "nepoznat screen op (shot|shot_fast|region)")
 
 
-def do_input(body: dict, level: int) -> dict:
+def do_input(body: dict, level: int, agent: str = "", is_admin: bool = False) -> dict:
     if level < LEVELS["interact"]:
         raise NodeError(403, "input traži interact", need="interact")
     resource = "input:%s" % NODE
@@ -816,7 +957,8 @@ def do_input(body: dict, level: int) -> dict:
     if not holder or not ltok:
         raise NodeError(409, "input traži lease (holder + lease_token)", resource=resource,
                         hint="POST /lease {op:acquire,resource:'%s'}" % resource)
-    lease_check(resource, holder, ltok)
+    # Fencing token se provjerava PRIJE akcije; vlasnik lease-a je vezan za token.
+    lease_check(resource, holder, ltok, owner=None if is_admin else agent)
 
     op = str(body.get("op") or "").lower()
     if op == "tap":
@@ -856,7 +998,7 @@ def do_input(body: dict, level: int) -> dict:
             "lease": {"resource": resource, "holder": holder}, "hc": r}
 
 
-def do_lease(body: dict) -> dict:
+def do_lease(body: dict, agent: str = "", is_admin: bool = False) -> dict:
     op = str(body.get("op") or "").lower()
     resource = str(body.get("resource") or "").strip()
     if not resource:
@@ -870,15 +1012,16 @@ def do_lease(body: dict) -> dict:
         raise NodeError(400, "ttl mora biti broj")
     ttl = max(5.0, min(ttl, 3600.0))
     if op == "acquire":
-        if not holder:
-            raise NodeError(400, "holder obavezan za acquire")
-        return lease_acquire(resource, holder, ttl)
+        # holder je labela (npr. "agent-42"), ali vlasnik lease-a je identitet
+        # iz verifikovanog tokena — drugi agent ga ne može preuzeti/držati.
+        return lease_acquire(resource, holder or agent, ttl, owner=agent)
     if op in ("renew", "release"):
         tok = _pick_token(body, ("token", "fencing_token", "lease_token"))
         if not holder or not tok:
             raise NodeError(400, "holder i token obavezni za %s" % op)
-        return lease_renew(resource, holder, tok, ttl) if op == "renew" \
-            else lease_release(resource, holder, tok)
+        owner = None if is_admin else agent
+        return lease_renew(resource, holder, tok, ttl, owner=owner) if op == "renew" \
+            else lease_release(resource, holder, tok, owner=owner)
     raise NodeError(400, "nepoznat lease op (acquire|renew|release)")
 
 
@@ -989,7 +1132,7 @@ def _check_nonce(hdrs, method: str = "POST") -> bool:
     return True
 
 
-def do_ui(body: dict, level: int) -> dict:
+def do_ui(body: dict, level: int, agent: str = "", is_admin: bool = False) -> dict:
     """a11y sloj: tree (view) i act (interact + lease input:<node>)."""
     op = str(body.get("op") or "tree").lower()
     if op == "tree":
@@ -1005,7 +1148,11 @@ def do_ui(body: dict, level: int) -> dict:
             raise NodeError(400, "ui act traži name/ref")
         holder = str(body.get("holder") or "").strip()
         ltok = _pick_token(body, ("lease_token", "fencing_token"))
-        lease_check("input:%s" % NODE, holder, ltok)
+        if not holder or not ltok:
+            raise NodeError(409, "ui act traži lease (holder + lease_token)",
+                            resource="input:%s" % NODE)
+        lease_check("input:%s" % NODE, holder, ltok,
+                    owner=None if is_admin else agent)
         r = hc_call("uiact " + name, timeout=20)
         return {"ok": bool(r.get("ok")), "op": "act", "name": name, "result": r}
     raise NodeError(400, "ui op mora biti tree|act", op=op)
@@ -1067,32 +1214,61 @@ class Handler(BaseHTTPRequestHandler):
     def _auth(self):
         """Vrati (agent, level_str, level_int, via).
 
-        Nivo iz agents.json je GORNJA granica; X-Gnp-Level može samo sniziti.
+        Identitet se izvodi ISKLJUČIVO iz verifikovanog X-Token (SHA-256 match
+        protiv agents.json). X-Gnp-Agent i tijelo zahtjeva NE mogu birati
+        identitet: ako se header ne slaže sa vlasnikom tokena -> 401.
+        Nivo iz policy-ja je GORNJA granica; X-Gnp-Level može samo sniziti.
+        Svaka neispravna/nepoznata/prazna konfiguracija -> 401/503 (fail closed).
         """
-        aid = (self.headers.get("X-Gnp-Agent") or "legacy")[:64]
         hdr = (self.headers.get("X-Gnp-Level") or "").strip().lower()
         if hdr and hdr not in LEVELS:
             raise NodeError(400, "X-Gnp-Level mora biti view|interact|admin")
         tok = (self.headers.get("X-Token") or "").strip()
-        pol = agents_get(aid)
+        claim = (self.headers.get("X-Gnp-Agent") or "").strip()[:64]
+        agents, ok = agents_load()
+        if not ok:
+            raise NodeError(503, "agents policy nečitljiv (fail closed)")
+
+        aid, pol, via = "", None, ""
+        if tok:
+            th = _sha(tok.encode("utf-8"))
+            hits = [(a, p) for a, p in agents.items()
+                    if isinstance(p, dict) and p.get("token_sha256")
+                    and hmac.compare_digest(th, str(p.get("token_sha256")))]
+            if len(hits) == 1:
+                aid, pol, via = hits[0][0], hits[0][1], "policy"
+            elif len(hits) > 1:
+                # dva agenta sa istim token hash-om = neodređen identitet
+                raise NodeError(401, "token odgovara više agenata (fail closed)")
+
+        if pol is None and tok and not agents and not os.path.exists(AGENTS_PATH) \
+                and TOKEN and hmac.compare_digest(tok, TOKEN):
+            # Bootstrap: nema policy fajla (npr. read-only home), jedan čvor =
+            # jedan token. Samo kad TOKEN nije prazan.
+            aid, pol, via = "legacy", {"level": "interact", "allow": ["*"]}, "bootstrap"
+
+        if pol is not None and pol.get("expires_at"):
+            try:
+                exp = float(pol["expires_at"])
+            except (TypeError, ValueError):
+                raise NodeError(401, "nevalidan expires_at u policy-ju", agent=aid)
+            if time.time() > exp:
+                raise NodeError(401, "token istekao", agent=aid)
+
         if pol is None:
-            if os.path.exists(AGENTS_PATH) and \
-                    os.environ.get("GNP_NODE_STRICT_AGENTS", "1") == "1":
-                raise NodeError(401, "nepoznat agent", agent=aid)
-            if tok and TOKEN and hmac.compare_digest(tok, TOKEN):
-                base_s = "interact"
-            elif TRUST_LOOPBACK and self._client_loopback() and not tok:
-                base_s = "interact"
+            if TRUST_LOOPBACK and self._client_loopback() and not tok:
+                # Eksplicitni opt-in: loopback bez tokena = "loopback" identitet,
+                # nikad admin i nikad tuđi identitet.
+                aid, pol, via = "loopback", {"level": "interact", "allow": ["*"]}, "loopback"
             else:
                 raise NodeError(401, "X-Token obavezan/neispravan")
-            via = "legacy"
-        else:
-            if not tok or not hmac.compare_digest(_sha(tok.encode("utf-8")), str(pol.get("token_sha256", ""))):
-                raise NodeError(401, "agent token ne odgovara", agent=aid)
-            base_s = str(pol.get("level") or "view").lower()
-            if base_s not in LEVELS:
-                raise NodeError(403, "nevalidan policy level", agent=aid)
-            via = "policy"
+
+        if claim and claim != aid:
+            raise NodeError(401, "X-Gnp-Agent ne odgovara tokenu", agent=aid,
+                            claimed=claim)
+        base_s = str(pol.get("level") or "view").lower()
+        if base_s not in LEVELS:
+            raise NodeError(403, "nevalidan policy level", agent=aid)
         lvl_s = hdr if hdr in LEVELS else base_s
         if LEVELS[lvl_s] > LEVELS[base_s]:
             lvl_s = base_s
@@ -1173,12 +1349,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._need(lvl, "view")
                 resp = do_screen(body)
             elif path == "/input" and method == "POST":
-                resp = do_input(body, lvl)
+                resp = do_input(body, lvl, agent, lvl >= LEVELS["admin"])
             elif path == "/ui" and method == "POST":
-                resp = do_ui(body, lvl)
+                resp = do_ui(body, lvl, agent, lvl >= LEVELS["admin"])
             elif path == "/lease" and method == "POST":
                 self._need(lvl, "interact")
-                resp = do_lease(body)
+                resp = do_lease(body, agent, lvl >= LEVELS["admin"])
             elif path == "/mcp" and method == "POST":
                 resp = do_mcp(body, lvl)
             elif path == "/acp" and method == "POST":
@@ -1223,15 +1399,38 @@ def main() -> int:
     ap.add_argument("--tls-key", default=os.environ.get("GNP_NODE_TLS_KEY", "~/.gnp/pki/node.key"))
     ap.add_argument("--tls-ca", default=os.environ.get("GNP_NODE_TLS_CA", "~/.gnp/pki/ca.pem"))
     a = ap.parse_args()
-    if not TOKEN:
-        print("UPOZORENJE: HC token nije nađen (GNP_HC_TOKEN / /etc/gnp-node.env) — "
-              "samo loopback trust ako je uključen.", flush=True)
-    audit_init()
-    agents_init()
+    adm_tok = (os.environ.get("GNP_NODE_ADMIN_TOKEN") or "").strip()
+    if not TOKEN and not adm_tok and not TRUST_LOOPBACK:
+        print("FAIL: nijedan kredencijal nije konfigurisan (GNP_HC_TOKEN / GNP_TOKEN_FILE / "
+              "GNP_NODE_ADMIN_TOKEN). Postavi token ili eksplicitno "
+              "GNP_NODE_TRUST_LOOPBACK=1 — odbijam start (fail closed).", flush=True)
+        return 2
+    if TRUST_LOOPBACK:
+        print("UPOZORENJE: GNP_NODE_TRUST_LOOPBACK=1 — svaki lokalni proces bez tokena "
+              "dobija 'interact' nivo. Ne koristi na dijeljenom hostu.", flush=True)
+    elif not TOKEN:
+        print("UPOZORENJE: HC token nije nađen — /exec, /input, /job i proxy prema HC "
+              "neće imati token (radi samo admin token).", flush=True)
+    try:
+        os.makedirs(BASE, mode=0o700, exist_ok=True)
+    except OSError as e:
+        print("FAIL: GNP base %s nije dostupan (%s) — odbijam start." % (BASE, e), flush=True)
+        return 3
     try:
         _db()
     except Exception as e:
-        print("lease DB init fail: %s" % e, flush=True)
+        print("FAIL: lease DB init (%s) — odbijam start (bez lease-a nema fencing "
+              "garancije)." % e, flush=True)
+        return 4
+    try:
+        audit_init()
+        with open(AUDIT_PATH, "a", encoding="utf-8"):
+            pass
+    except OSError as e:
+        print("FAIL: audit log %s nije upisiv (%s) — odbijam start (bez audita nema "
+              "tamper-evident garancije)." % (AUDIT_PATH, e), flush=True)
+        return 5
+    agents_init()
     srv = None
     last = None
     for cand in (a.port, a.port + 1, a.port + 2):
@@ -1246,6 +1445,9 @@ def main() -> int:
         return 1
     if a.tls:
         import ssl
+        a.tls_cert = os.path.expanduser(a.tls_cert)
+        a.tls_key = os.path.expanduser(a.tls_key)
+        a.tls_ca = os.path.expanduser(a.tls_ca)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(a.tls_cert, a.tls_key)
         ctx.verify_mode = ssl.CERT_REQUIRED
