@@ -260,7 +260,7 @@ def audit_append(agent: str, op: str, target: str, args, result, rc: int) -> dic
             "rc": rc,
             "prev_hash": prev,
         }
-        core["hash"] = _sha(_canon(core))
+        core["hash"] = _sha(_canon(core))  # UNKEYED: sees corruption, not a writer who recomputes
         try:
             with open(AUDIT_PATH, "a", encoding="utf-8") as fh:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)

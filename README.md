@@ -15,7 +15,7 @@ Minimal **GNP/1** trust plane for machine nodes: one node = one port = one token
 
 ## Why
 
-Agents that act on real machines need more than a prompt: a gate that (a) checks *who* can act, (b) serializes conflicting actions with leases, (c) records tamper-evident evidence, and (d) refuses when uncertain (fail-closed). GNP/1 is that small layer — no framework, stdlib only.
+Agents that act on real machines need more than a prompt: a gate that (a) checks *who* can act, (b) serializes conflicting actions with leases, (c) records evidence in a hash chain that shows accidental corruption and naive deletion; the chain is unkeyed today, so an attacker with write access to the file can recompute it — HMAC is planned, not shipped, and (d) refuses when uncertain (fail-closed). GNP/1 is that small layer — no framework, stdlib only.
 
 ## Quick start
 
