@@ -17,8 +17,8 @@ CLI:
 
 Python:
   from gnp_hc_job import job
-  job("linux3", "open xterm")            # izvrši jednom
-  job("linux3", "open xterm")            # -> {"cached": True, ...}
+  job("node-a", "open xterm")            # izvrši jednom
+  job("node-a", "open xterm")            # -> {"cached": True, ...}
 """
 from __future__ import annotations
 
